@@ -58,8 +58,6 @@ class AmazonS3 extends StorageAdapter {
 	private static array $tmpFiles = [];
 	/** @var array<string, mixed> */
 	private array $params;
-	private bool $test = false;
-	private int $timeout = 15;
 	/** @var int in seconds */
 	private int $rescanDelay = 10;
 	private string $id;
@@ -78,15 +76,6 @@ class AmazonS3 extends StorageAdapter {
 		}
 
 		return $path;
-	}
-
-	/**
-	 * when running the tests wait to let the buckets catch up
-	 */
-	private function testTimeout(): void {
-		if ($this->test) {
-			\sleep($this->timeout);
-		}
 	}
 
 	private function isRoot($path): bool {
@@ -165,8 +154,9 @@ class AmazonS3 extends StorageAdapter {
 		$this->id = self::storageId($params);
 
 		$this->bucket = $params['bucket'];
-		$this->test = isset($params['test']);
-		$this->timeout = $params['timeout'] ?? 15;
+		// Keine Testpausen aus den Angaben der Einhängung: Mit „test“ und
+		// „timeout“ schlief bisher jede Schreib- und Verbindungsoperation so
+		// lange wie angegeben und hielt PHP-Prozesse des Webservers fest.
 		$this->rescanDelay = $params['rescanDelay'] ?? 10;
 		$params['region'] = empty($params['region']) ? 'eu-west-1' : $params['region'];
 		$params['hostname'] = empty($params['hostname']) ? 's3.amazonaws.com' : $params['hostname'];
@@ -215,7 +205,6 @@ class AmazonS3 extends StorageAdapter {
 				'Body' => '',
 				'ContentType' => 'httpd/unix-directory'
 			]);
-			$this->testTimeout();
 		} catch (S3Exception $e) {
 			$this->logger->logException($e, ['app'=>'files_external']);
 			return false;
@@ -280,7 +269,6 @@ class AmazonS3 extends StorageAdapter {
 						'Quiet' => true
 					]
 				]);
-				$this->testTimeout();
 				// Einzelne Fehler meldet S3 in einer erfolgreichen Antwort
 				if (!empty($result['Errors'])) {
 					$this->logger->error(
@@ -409,7 +397,6 @@ class AmazonS3 extends StorageAdapter {
 				'Bucket' => $this->bucket,
 				'Key' => $path
 			]);
-			$this->testTimeout();
 		} catch (S3Exception $e) {
 			$this->logger->logException($e, ['app'=>'files_external']);
 			return false;
@@ -491,10 +478,11 @@ class AmazonS3 extends StorageAdapter {
 					'Bucket' => $this->bucket,
 					'Key' => $this->cleanKey($path),
 					'Metadata' => $metadata,
-					'CopySource' => $this->bucket . '/' . $path,
+					// maskiert wie in copy(): S3 dekodiert die Quelle, aus
+					// „Rechnung%20Mai.pdf“ wurde sonst „Rechnung Mai.pdf“
+					'CopySource' => S3Client::encodeKey($this->bucket . '/' . $path),
 					'MetadataDirective' => 'REPLACE',
 				]);
-				$this->testTimeout();
 			} else {
 				$mimeType = \OC::$server->getMimeTypeDetector()->detectPath($path);
 				$this->getConnection()->putObject([
@@ -505,7 +493,6 @@ class AmazonS3 extends StorageAdapter {
 					'ContentType' => $mimeType,
 					'MetadataDirective' => 'REPLACE',
 				]);
-				$this->testTimeout();
 			}
 		} catch (S3Exception $e) {
 			$this->logger->logException($e, ['app'=>'files_external']);
@@ -527,7 +514,6 @@ class AmazonS3 extends StorageAdapter {
 					'Key' => $this->cleanKey($path2),
 					'CopySource' => S3Client::encodeKey($this->bucket . '/' . $path1)
 				]);
-				$this->testTimeout();
 			} catch (S3Exception $e) {
 				$this->logger->logException($e, ['app'=>'files_external']);
 				return false;
@@ -541,7 +527,6 @@ class AmazonS3 extends StorageAdapter {
 					'Key' => $path2 . '/',
 					'CopySource' => S3Client::encodeKey($this->bucket . '/' . $path1 . '/')
 				]);
-				$this->testTimeout();
 			} catch (S3Exception $e) {
 				$this->logger->logException($e, ['app'=>'files_external']);
 				return false;
@@ -683,7 +668,6 @@ class AmazonS3 extends StorageAdapter {
 					'waiter.interval' => 1,
 					'waiter.max_attempts' => 15
 				]);
-				$this->testTimeout();
 			}
 		} catch (S3Exception $e) {
 			// Falsche Schlüssel oder Gegenstelle nicht erreichbar: Der Kern zeigt den Speicher
@@ -713,7 +697,6 @@ class AmazonS3 extends StorageAdapter {
 				'ContentType' => \OC::$server->getMimeTypeDetector()->detect($tmpFile),
 				'ContentLength' => \filesize($tmpFile)
 			]);
-			$this->testTimeout();
 
 			\unlink($tmpFile);
 		} catch (S3Exception $e) {

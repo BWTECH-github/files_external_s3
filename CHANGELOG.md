@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.5] - 2026-12-08
+
+### Sicherheit
+
+- Die Angaben „test“ und „timeout“ einer Einhängung wirken nicht mehr. Mit ihnen wartete jede Schreib- und Verbindungsoperation so lange wie angegeben; wer Einhängungen anlegen darf, konnte damit PHP-Prozesse des Webservers beliebig lange festhalten.
+
+### Behoben
+
+- Änderungszeit setzen, etwa nach dem Hochladen mit dem Desktop-Client: Bei Dateinamen mit %, ? oder Umlauten war die Kopierquelle nicht maskiert. S3 kopierte dann eine andere Datei über die gerade hochgeladene (aus „Rechnung%20Mai.pdf“ wurde „Rechnung Mai.pdf“) oder lehnte ab, und die Änderungszeit fehlte.
+
 ## [3.0.3] - 2026-11-26
 
 ### Behoben
