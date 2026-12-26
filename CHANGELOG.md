@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.6] - 2026-12-26
+
+### Sicherheit
+
+- Zwei mitgelieferte Bibliotheken stehen auf Fassungen ohne bekannte Sicherheitsmeldung: mtdowling/jmespath.php 2.9.4 (GHSA-c9fr-hwjh-j52m) und symfony/filesystem 7.4.27 (CVE-2026-135803). Die gemeldeten Funktionen benutzt die App nicht: Der Kompilier-Modus von JMESPath ist nur mit der Umgebungsvariable `JP_PHP_COMPILE` aktiv, und symfony/filesystem verwendet das AWS-SDK allein in einem Installationsskript. Sicherheitsprüfungen melden die alten Stände trotzdem.
+
 ## [3.0.5] - 2026-12-08
 
 ### Sicherheit
