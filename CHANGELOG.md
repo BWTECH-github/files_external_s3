@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.0.7] - 2026-12-27
+
+### Behoben
+
+- Nimmt S3 eine Datei nicht an, weil Rechte fehlen, der Speicher voll ist oder die Verbindung abreißt, meldet owncloud.online einen Fehler. Bisher galt sie als gespeichert, obwohl sie nie ankam. Beim Verschieben in den S3-Speicher ging so auch das Original verloren.
+- Eine kurze Störung bei S3 kostet keine Freigaben, Links, Favoriten und Kommentare mehr. Bisher hielt die App Dateien für gelöscht, die S3 gerade nicht liefern konnte, und owncloud.online vergaß sie beim nächsten Durchsuchen. Jetzt pausiert der Speicher bis zu zehn Minuten; `occ files_external:verify <ID>` gibt ihn sofort wieder frei.
+- Ordner werden ganz umbenannt und kopiert oder gar nicht. Ließ sich eine Datei darin nicht kopieren, wurde sie bisher trotzdem am alten Ort gelöscht.
+- Ein S3-Server, der nicht antwortet, hält eine Anfrage weniger als eine Minute auf. Bisher waren es viele Minuten, und bald war kein Prozess des Webservers mehr frei.
+- Dateien über 5 GB lassen sich hochladen, kopieren und umbenennen. Sie gehen in Teilen zu S3, mehr nimmt S3 in einer Anfrage nicht an.
+- Der Zugangsschlüssel braucht kein Recht auf die Zugriffsliste des Buckets mehr. Ohne dieses Recht blieb der Speicher nach einer Störung dauerhaft gesperrt.
+- Scheitert beim Umbenennen das Löschen am alten Ort, bleibt die Kopie am neuen Ort stehen. Bisher räumte die App sie weg, auch wenn am alten Ort schon Dateien fehlten.
+- Beim Setzen der Änderungszeit, etwa nach dem Hochladen mit dem Desktop-Client, behält die Datei auf S3 ihren Dateityp.
+- Zwischendateien verschwinden gleich nach dem Lesen. Ein langer Hintergrundlauf füllte bisher mit ihnen die Platte des Servers.
+
 ## [3.0.6] - 2026-12-26
 
 ### Sicherheit

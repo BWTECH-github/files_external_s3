@@ -38,13 +38,22 @@
 
 namespace OCA\FilesExternalS3\Storage;
 
+use Aws\Exception\AwsException;
+use Aws\Exception\MultipartUploadException;
 use Aws\Handler\Guzzle\GuzzleHandler;
+use Aws\Multipart\AbstractUploadManager;
+use Aws\ResultInterface;
 use Aws\S3\Exception\S3Exception;
+use Aws\S3\MultipartCopy;
+use Aws\S3\MultipartUploader;
 use Aws\S3\S3Client;
 use DateTimeInterface;
 use GuzzleHttp\Handler\CurlMultiHandler;
 use GuzzleHttp\Middleware;
 use Icewind\Streams\IteratorDirectory;
+use OC\Files\Stream\Close;
+use OCP\Files\EntityTooLargeException;
+use OCP\Files\ForbiddenException;
 use OCP\Files\Storage\StorageAdapter;
 use OCP\Files\StorageNotAvailableException;
 use OCP\ILogger;
@@ -52,6 +61,16 @@ use OCP\ITempManager;
 use Psr\Http\Message\RequestInterface;
 
 class AmazonS3 extends StorageAdapter {
+	/** Mehr nimmt S3 in einer einzelnen Anfrage nicht an, größere Dateien gehen in Teilen hinüber */
+	protected const MAX_REQUEST_SIZE = 5 * 1024 * 1024 * 1024;
+	protected const PART_SIZE = 64 * 1024 * 1024;
+
+	/**
+	 * An diesem Satz erkennt der Desktop-Client, dass nur ein Speicher fehlt. Jede andere 503-Antwort hält
+	 * er für den Wartungsmodus und bricht den ganzen Abgleich ab.
+	 */
+	private const UNAVAILABLE = 'Storage is temporarily not available';
+
 	private ?S3Client $connection = null;
 	private string $bucket;
 	/** @var array<string, string> */
@@ -63,6 +82,8 @@ class AmazonS3 extends StorageAdapter {
 	private string $id;
 	private ILogger $logger;
 	private ITempManager $tempManager;
+	/** @var array<string, true> siehe file_exists() */
+	private array $failedWrites = [];
 
 	/**
 	 * @param string $path
@@ -169,6 +190,81 @@ class AmazonS3 extends StorageAdapter {
 	}
 
 	/**
+	 * Unterscheidet „S3 sagt nein“ von „S3 antwortet gerade nicht“. Eine Störung sagt nichts über die Datei.
+	 * Als „gibt es nicht“ weitergegeben, verschwand die Datei beim nächsten Durchsuchen aus ownCloud, und mit
+	 * ihr Freigaben, Links und Kommentare.
+	 *
+	 * @param AwsException|MultipartUploadException $e
+	 * @return false S3 hat abgelehnt
+	 * @throws StorageNotAvailableException
+	 */
+	private function failed(\RuntimeException $e): bool {
+		$this->logger->logException($e, ['app'=>'files_external']);
+		if ($this->isUnavailable($e)) {
+			throw new StorageNotAvailableException(self::UNAVAILABLE, StorageNotAvailableException::STATUS_ERROR, $e);
+		}
+		return false;
+	}
+
+	private function isUnavailable(\RuntimeException $e): bool {
+		$cause = $e instanceof AwsException ? $e : $e->getPrevious();
+		if (!$cause instanceof AwsException) {
+			// Übertragung in Teilen: Woran die einzelnen Teile gescheitert sind, steht nur im Text
+			return !$this->bucketAnswers();
+		}
+		// Ein gesperrter oder abgelaufener Schlüssel sieht aus wie eine einzelne gesperrte Datei
+		return $this->isOutage($cause) || ($cause->getStatusCode() === 403 && !$this->bucketAnswers());
+	}
+
+	private function isOutage(AwsException $e): bool {
+		$status = $e->getStatusCode();
+		if ($status === null || $status === 408 || $status === 429) {
+			return true;
+		}
+		if ($status < 300) {
+			// Die Antwort riss mittendrin ab. cURL 23 dagegen heißt: Auf diesem Server ist kein Platz für die Zwischendatei
+			return !\str_contains($e->getMessage(), 'cURL error 23');
+		}
+		// 501: Der Anbieter kennt den Befehl nicht. 507: Der Speicher ist voll, lesen lässt er sich weiterhin
+		return ($status >= 500 && $status !== 501 && $status !== 507)
+			|| \in_array($e->getAwsErrorCode(), ['RequestTimeout', 'NoSuchBucket'], true);
+	}
+
+	private function bucketAnswers(): bool {
+		try {
+			$this->checkBucket($this->getConnection());
+			return true;
+		} catch (S3Exception $e) {
+			return false;
+		}
+	}
+
+	/**
+	 * Damit beginnt jede Anfrage. Nimmt S3 die Verbindung an und antwortet dann nicht, hinge sie ohne Zeitgrenze für
+	 * immer, und bald wäre kein Prozess des Webservers mehr frei.
+	 *
+	 * @throws S3Exception
+	 */
+	private function checkBucket(S3Client $connection): void {
+		$connection->headBucket(['Bucket' => $this->bucket, '@retries' => 1, '@http' => ['timeout' => 20]]);
+	}
+
+	/**
+	 * @return ResultInterface|false|null Angaben zum Objekt; null: gibt es nicht; false: vorhanden, aber nicht lesbar
+	 * @throws StorageNotAvailableException
+	 */
+	private function head(string $key) {
+		try {
+			return $this->getConnection()->headObject([
+				'Bucket' => $this->bucket,
+				'Key' => $key
+			]);
+		} catch (S3Exception $e) {
+			return $e->getStatusCode() === 404 ? null : $this->failed($e);
+		}
+	}
+
+	/**
 	 * Remove a file or folder
 	 *
 	 * @param string $path
@@ -206,8 +302,7 @@ class AmazonS3 extends StorageAdapter {
 				'ContentType' => 'httpd/unix-directory'
 			]);
 		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
-			return false;
+			return $this->failed($e);
 		}
 
 		return true;
@@ -215,6 +310,11 @@ class AmazonS3 extends StorageAdapter {
 
 	#[\Override]
 	public function file_exists($path) {
+		if (isset($this->failedWrites[$this->normalizePath($path)])) {
+			// owncloud.online bis 11.1.4 hält nach einem Schreibfehler die Datei am Ziel für halb geschrieben
+			// und löscht sie. Tatsächlich steht dort unversehrt die alte Fassung – also gibt es nichts zu löschen.
+			return false;
+		}
 		return $this->filetype($path) !== false;
 	}
 
@@ -258,32 +358,41 @@ class AmazonS3 extends StorageAdapter {
 			// liest Seite für Seite (höchstens 1000 Schlüssel) ab dem letzten Schlüssel weiter,
 			// ein Löschauftrag nimmt ebenfalls höchstens 1000 Schlüssel.
 			foreach ($this->getConnection()->getPaginator('ListObjects', $params) as $page) {
-				$keys = \array_map(static fn ($object) => ['Key' => $object['Key']], $page['Contents'] ?? []);
-				if ($keys === []) {
-					continue;
-				}
-				$result = $this->getConnection()->deleteObjects([
-					'Bucket' => $this->bucket,
-					'Delete' => [
-						'Objects' => $keys,
-						'Quiet' => true
-					]
-				]);
-				// Einzelne Fehler meldet S3 in einer erfolgreichen Antwort
-				if (!empty($result['Errors'])) {
-					$this->logger->error(
-						'Could not delete ' . \count($result['Errors']) . ' objects in bucket ' . $this->bucket
-						. ', first ' . $result['Errors'][0]['Key'] . ': ' . $result['Errors'][0]['Code'],
-						['app' => 'files_external']
-					);
+				if (!$this->deleteKeys(\array_column($page['Contents'] ?? [], 'Key'))) {
 					return false;
 				}
 			}
 		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
-			return false;
+			return $this->failed($e);
 		}
 		return true;
+	}
+
+	/**
+	 * @param string[] $keys
+	 * @return bool false, wenn auch nur eines übrig blieb
+	 */
+	private function deleteKeys(array $keys): bool {
+		$complete = true;
+		foreach (\array_chunk($keys, 1000) as $part) {
+			$result = $this->getConnection()->deleteObjects([
+				'Bucket' => $this->bucket,
+				'Delete' => [
+					'Objects' => \array_map(static fn ($key) => ['Key' => $key], $part),
+					'Quiet' => true
+				]
+			]);
+			// Einzelne Fehler meldet S3 in einer erfolgreichen Antwort
+			if (!empty($result['Errors'])) {
+				$this->logger->error(
+					'Could not delete ' . \count($result['Errors']) . ' objects in bucket ' . $this->bucket
+					. ', first ' . $result['Errors'][0]['Key'] . ': ' . $result['Errors'][0]['Code'],
+					['app' => 'files_external']
+				);
+				$complete = false;
+			}
+		}
+		return $complete;
 	}
 
 	#[\Override]
@@ -317,45 +426,34 @@ class AmazonS3 extends StorageAdapter {
 
 			return IteratorDirectory::wrap($files);
 		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
-			return false;
+			return $this->failed($e);
 		}
 	}
 
 	#[\Override]
 	public function stat($path) {
 		$path = $this->normalizePath($path);
+		$object = $this->isRoot($path) ? null : $this->head($path);
 
-		try {
-			$stat = [];
-			if ($this->is_dir($path)) {
-				//folders don't really exist
-				$stat['size'] = -1; //unknown
-				$stat['mtime'] = \time() - $this->rescanDelay * 1000;
+		if ($object) {
+			$stat = ['size' => $object['ContentLength'] ?: 0];
+			if (isset($object['Metadata']['lastmodified'])) {
+				$stat['mtime'] = \strtotime($object['Metadata']['lastmodified']);
 			} else {
-				$result = $this->getConnection()->headObject([
-					'Bucket' => $this->bucket,
-					'Key' => $path
-				]);
-
-				$stat['size'] = $result['ContentLength'] ?: 0;
-				if (isset($result['Metadata']['lastmodified'])) {
-					// The underlying type doc for headObject says that it is an \Aws\Result
-					// And phan understands that Result should have only 1 level
-					// of array keys that are strings. But actually it can have 2 levels.
-					/** @phan-suppress-next-line PhanTypeMismatchDimFetch */
-					$stat['mtime'] = \strtotime($result['Metadata']['lastmodified']);
-				} else {
-					$stat['mtime'] = \strtotime($result['LastModified']);
-				}
+				$stat['mtime'] = \strtotime($object['LastModified']);
 			}
-			$stat['atime'] = \time();
-
-			return $stat;
-		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
+		} elseif ($this->isRoot($path) || $this->head($path . '/')) {
+			//folders don't really exist
+			$stat = [
+				'size' => -1, //unknown
+				'mtime' => \time() - $this->rescanDelay * 1000,
+			];
+		} else {
 			return false;
 		}
+		$stat['atime'] = \time();
+
+		return $stat;
 	}
 
 	#[\Override]
@@ -365,20 +463,10 @@ class AmazonS3 extends StorageAdapter {
 		if ($this->isRoot($path)) {
 			return 'dir';
 		}
-
-		try {
-			if ($this->getConnection()->doesObjectExist($this->bucket, $path)) {
-				return 'file';
-			}
-			if ($this->getConnection()->doesObjectExist($this->bucket, $path.'/')) {
-				return 'dir';
-			}
-		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
-			return false;
+		if ($this->head($path)) {
+			return 'file';
 		}
-
-		return false;
+		return $this->head($path . '/') ? 'dir' : false;
 	}
 
 	/**
@@ -398,8 +486,7 @@ class AmazonS3 extends StorageAdapter {
 				'Key' => $path
 			]);
 		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
-			return false;
+			return $this->failed($e);
 		}
 
 		return true;
@@ -413,7 +500,6 @@ class AmazonS3 extends StorageAdapter {
 			case 'r':
 			case 'rb':
 				$tmpFile = $this->tempManager->getTemporaryFile();
-				self::$tmpFiles[$tmpFile] = $path;
 
 				try {
 					$this->getConnection()->getObject([
@@ -421,12 +507,14 @@ class AmazonS3 extends StorageAdapter {
 						'Key' => $path,
 						'SaveAs' => $tmpFile
 					]);
+					return \fopen($tmpFile, 'rb');
 				} catch (S3Exception $e) {
-					$this->logger->logException($e, ['app'=>'files_external']);
-					return false;
+					return $this->failed($e);
+				} finally {
+					// Lesbar bleibt der Inhalt bis zum Schließen. Ein Hintergrundjob, der viele Dateien liest,
+					// füllte sonst bis zu seinem Ende die Platte des Servers
+					\unlink($tmpFile);
 				}
-
-				return \fopen($tmpFile, 'rb');
 			case 'w':
 			case 'wb':
 			case 'a':
@@ -445,11 +533,15 @@ class AmazonS3 extends StorageAdapter {
 					$ext = '';
 				}
 				$tmpFile = $this->tempManager->getTemporaryFile($ext);
-				\OC\Files\Stream\Close::registerCallback($tmpFile, [$this, 'writeBack']);
-				if ($this->file_exists($path)) {
+				unset($this->failedWrites[$path]);
+				if ($mode[0] !== 'w' && $this->file_exists($path)) {
 					$source = $this->fopen($path, 'r');
-					\file_put_contents($tmpFile, $source);
+					if (!\is_resource($source) || \file_put_contents($tmpFile, $source) === false) {
+						// Ohne den bisherigen Inhalt ersetzte das Angehängte die ganze Datei
+						return false;
+					}
 				}
+				Close::registerCallback($tmpFile, [$this, 'writeBack']);
 				self::$tmpFiles[$tmpFile] = $path;
 
 				return \fopen('close://' . $tmpFile, $mode);
@@ -468,21 +560,23 @@ class AmazonS3 extends StorageAdapter {
 			'lastmodified' => \gmdate(DateTimeInterface::RFC1123, $mtime)
 		];
 
-		$fileType = $this->filetype($path);
+		if ($this->isRoot($path)) {
+			return false;
+		}
+		$object = $this->head($path);
+		if ($object === null && $object = $this->head($path . '/')) {
+			$path .= '/';
+		}
+		if ($object === false) {
+			// vorhanden, aber nicht lesbar: Neu anlegen hieße, die Datei mit nichts zu überschreiben
+			return false;
+		}
 		try {
-			if ($fileType !== false) {
-				if ($fileType === 'dir' && ! $this->isRoot($path)) {
-					$path .= '/';
-				}
-				$this->getConnection()->copyObject([
-					'Bucket' => $this->bucket,
-					'Key' => $this->cleanKey($path),
+			if ($object !== null) {
+				$this->copyObject($path, $path, (int)$object['ContentLength'], \array_filter([
 					'Metadata' => $metadata,
-					// maskiert wie in copy(): S3 dekodiert die Quelle, aus
-					// „Rechnung%20Mai.pdf“ wurde sonst „Rechnung Mai.pdf“
-					'CopySource' => S3Client::encodeKey($this->bucket . '/' . $path),
-					'MetadataDirective' => 'REPLACE',
-				]);
+					'ContentType' => $object['ContentType'],
+				]));
 			} else {
 				$mimeType = \OC::$server->getMimeTypeDetector()->detectPath($path);
 				$this->getConnection()->putObject([
@@ -494,9 +588,8 @@ class AmazonS3 extends StorageAdapter {
 					'MetadataDirective' => 'REPLACE',
 				]);
 			}
-		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
-			return false;
+		} catch (S3Exception | MultipartUploadException $e) {
+			return $this->failed($e);
 		}
 
 		return true;
@@ -507,74 +600,151 @@ class AmazonS3 extends StorageAdapter {
 		$path1 = $this->normalizePath($path1);
 		$path2 = $this->normalizePath($path2);
 
-		if ($this->is_file($path1)) {
-			try {
-				$this->getConnection()->copyObject([
-					'Bucket' => $this->bucket,
-					'Key' => $this->cleanKey($path2),
-					'CopySource' => S3Client::encodeKey($this->bucket . '/' . $path1)
-				]);
-			} catch (S3Exception $e) {
-				$this->logger->logException($e, ['app'=>'files_external']);
-				return false;
-			}
-		} else {
-			$this->remove($path2);
-
-			try {
-				$this->getConnection()->copyObject([
-					'Bucket' => $this->bucket,
-					'Key' => $path2 . '/',
-					'CopySource' => S3Client::encodeKey($this->bucket . '/' . $path1 . '/')
-				]);
-			} catch (S3Exception $e) {
-				$this->logger->logException($e, ['app'=>'files_external']);
-				return false;
-			}
-
-			$dh = $this->opendir($path1);
-			if (\is_resource($dh)) {
-				while (($file = \readdir($dh)) !== false) {
-					if (\OC\Files\Filesystem::isIgnoredDir($file)) {
-						continue;
-					}
-
-					$source = $path1 . '/' . $file;
-					$target = $path2 . '/' . $file;
-					$this->copy($source, $target);
-				}
-			}
+		$object = $this->isRoot($path1) ? null : $this->head($path1);
+		if (!$object) {
+			return $this->copyFolder($path1, $path2) !== null;
+		}
+		try {
+			$this->copyObject($path1, $path2, (int)$object['ContentLength']);
+		} catch (S3Exception | MultipartUploadException $e) {
+			return $this->failed($e);
 		}
 
 		return true;
 	}
 
+	/**
+	 * Kopie innerhalb des Buckets, ohne den Umweg über diesen Server
+	 *
+	 * @param array $replace Angaben, die statt derer der Quelle gelten sollen
+	 * @throws S3Exception
+	 * @throws MultipartUploadException
+	 */
+	private function copyObject(string $source, string $target, int $size, array $replace = []): void {
+		if ($size > static::MAX_REQUEST_SIZE) {
+			$this->transferInParts(new MultipartCopy(
+				$this->getConnection(),
+				['source_bucket' => $this->bucket, 'source_key' => $source],
+				[
+					'bucket' => $this->bucket,
+					'key' => $target,
+					'part_size' => static::PART_SIZE,
+					'metadata_directive' => $replace === [] ? 'COPY' : 'REPLACE',
+					'params' => $replace,
+				]
+			));
+			return;
+		}
+		$this->getConnection()->copyObject([
+			'Bucket' => $this->bucket,
+			'Key' => $target,
+			// maskiert, denn S3 dekodiert die Quelle: aus „Rechnung%20Mai.pdf“ würde sonst „Rechnung Mai.pdf“
+			'CopySource' => S3Client::encodeKey($this->bucket . '/' . $source),
+		] + ($replace === [] ? [] : $replace + ['MetadataDirective' => 'REPLACE']));
+	}
+
+	/**
+	 * Räumt nach einem Fehler die schon übertragenen Teile weg: In keiner Liste zu sehen, belegten sie weiter Platz.
+	 *
+	 * @throws MultipartUploadException
+	 */
+	private function transferInParts(AbstractUploadManager $transfer): void {
+		try {
+			$transfer->upload();
+		} catch (MultipartUploadException $e) {
+			if ($e->getState()->isInitiated()) {
+				try {
+					$this->getConnection()->abortMultipartUpload($e->getState()->getId());
+				} catch (S3Exception $abortError) {
+					$this->logger->logException($abortError, ['app'=>'files_external']);
+				}
+			}
+			throw $e;
+		}
+	}
+
+	/**
+	 * Alles unterhalb eines Ordners samt seinem eigenen Platzhalter
+	 *
+	 * @return array<string, int> Schlüssel und Größe
+	 */
+	private function objectsIn(string $folder): array {
+		$objects = [];
+		$pages = $this->getConnection()->getPaginator('ListObjects', [
+			'Bucket' => $this->bucket,
+			'Prefix' => $folder . '/'
+		]);
+		foreach ($pages as $page) {
+			foreach ($page['Contents'] ?? [] as $object) {
+				$objects[$object['Key']] = (int)($object['Size'] ?? 0);
+			}
+		}
+		return $objects;
+	}
+
+	/**
+	 * Kopiert einen Ordner ganz oder gar nicht.
+	 *
+	 * @return string[]|null Schlüssel der Quelle, die jetzt auch am Ziel liegen; null, wenn etwas fehlt
+	 */
+	private function copyFolder(string $source, string $target): ?array {
+		if ($this->isRoot($source) || \str_starts_with($target . '/', $source . '/')) {
+			// Ein Ordner passt nicht in sich selbst
+			return null;
+		}
+		$copies = [];
+		$previous = null;
+		try {
+			$objects = $this->objectsIn($source);
+			if ($objects === []) {
+				return null;
+			}
+			$previous = \array_keys($this->objectsIn($target));
+			if ($this->head($target)) {
+				$previous[] = $target;
+			}
+			foreach ($objects as $key => $size) {
+				$copy = $target . \substr($key, \strlen($source));
+				$this->copyObject($key, $copy, $size);
+				$copies[] = $copy;
+			}
+			// Der kopierte Ordner ersetzt, was vorher am Ziel stand
+			$this->deleteKeys(\array_diff($previous, $copies));
+			return \array_keys($objects);
+		} catch (S3Exception | MultipartUploadException $e) {
+			try {
+				$this->deleteKeys(\array_diff($copies, $previous ?? []));
+			} catch (S3Exception $cleanupError) {
+				$this->logger->logException($cleanupError, ['app'=>'files_external']);
+			}
+			$this->failed($e);
+			return null;
+		}
+	}
+
+	/**
+	 * S3 kennt kein Umbenennen, nur kopieren und löschen. Scheitert das Löschen, bleibt die Kopie in jedem Fall
+	 * stehen: Riss dabei die Verbindung ab oder ging nur ein Teil, ist sie womöglich das einzige Exemplar.
+	 */
 	#[\Override]
 	public function rename($path1, $path2) {
 		$path1 = $this->normalizePath($path1);
 		$path2 = $this->normalizePath($path2);
 
 		if ($this->is_file($path1)) {
-			if ($this->copy($path1, $path2) === false) {
-				return false;
-			}
-
-			if ($this->unlink($path1) === false) {
-				$this->unlink($path2);
-				return false;
-			}
-		} else {
-			if ($this->copy($path1, $path2) === false) {
-				return false;
-			}
-
-			if ($this->rmdir($path1) === false) {
-				$this->rmdir($path2);
-				return false;
-			}
+			return $this->copy($path1, $path2) && $this->unlink($path1);
 		}
 
-		return true;
+		$copied = $this->copyFolder($path1, $path2);
+		if ($copied === null) {
+			return false;
+		}
+		try {
+			// Nur was kopiert ist: Eine Datei, die inzwischen dazukam, gibt es am neuen Ort nicht
+			return $this->deleteKeys($copied);
+		} catch (S3Exception $e) {
+			return $this->failed($e);
+		}
 	}
 
 	/**
@@ -582,25 +752,15 @@ class AmazonS3 extends StorageAdapter {
 	 */
 	#[\Override]
 	public function test() {
-		if ($this->getConnection()->getApi()->hasOperation('GetBucketAcl')) {
-			$test = $this->getConnection()->getBucketAcl([
-				'Bucket' => $this->bucket,
-			]);
-			/** @phan-suppress-next-line PhanDeprecatedFunction */
-			if ($test !== null && $test->getPath('Owner/ID') !== null) {
-				return true;
-			}
-			return false;
+		// Schlüssel und Bucket hat der Verbindungsaufbau geprüft. Bis 3.0.6 fragte die App hier die Zugriffsliste
+		// des Buckets ab. Das darf ein Schlüssel nur für Dateien nicht, und der Kern gibt einen Speicher nach
+		// einer Störung erst wieder frei, wenn diese Prüfung gelingt: Er blieb dann für immer gesperrt.
+		try {
+			$this->checkBucket($this->getConnection());
+		} catch (S3Exception $e) {
+			return $this->failed($e);
 		}
-
-		$buckets = $this->getConnection()->listBuckets();
-		/** @phan-suppress-next-line PhanDeprecatedFunction */
-		if ($buckets->getPath('Owner/ID') === null) {
-			return false;
-		}
-		/** @phan-suppress-next-line PhanDeprecatedFunction */
-		$bucketExists = !empty(\array_filter($buckets->getPath('Buckets'), fn ($k) => $k['Name'] === $this->bucket));
-		return $bucketExists;
+		return true;
 	}
 
 	#[\Override]
@@ -632,6 +792,8 @@ class AmazonS3 extends StorageAdapter {
 			],
 			'endpoint' => $base_url,
 			'use_path_style_endpoint' => $this->params['use_path_style'],
+			// Ohne Grenze wartete jede Anfrage minutenlang auf eine Gegenstelle, die nicht antwortet
+			'http' => ['connect_timeout' => 10],
 		];
 		// Create a handler stack that has all the default middlewares attached
 		$handler = \GuzzleHttp\HandlerStack::create(new CurlMultiHandler());
@@ -658,7 +820,13 @@ class AmazonS3 extends StorageAdapter {
 		$connection = new S3Client($config);
 
 		try {
-			if (!$connection->doesBucketExist($this->bucket)) {
+			try {
+				$this->checkBucket($connection);
+			} catch (S3Exception $e) {
+				if ($this->isOutage($e)) {
+					throw $e;
+				}
+				// Gibt es ihn nicht, wird er angelegt. Stimmt der Schlüssel nicht, nennt erst diese Antwort den Grund
 				$connection->createBucket([
 					'Bucket' => $this->bucket
 				]);
@@ -674,7 +842,7 @@ class AmazonS3 extends StorageAdapter {
 			// als nicht verfügbar an, statt die Anfrage mit einem Serverfehler abzubrechen.
 			// Die Verbindung bleibt ungesetzt, damit der nächste Aufruf wieder prüft.
 			$this->logger->logException($e, ['app'=>'files_external']);
-			throw new StorageNotAvailableException('Bucket ' . $this->bucket . ' not available. ' . $e->getMessage(), StorageNotAvailableException::STATUS_ERROR, $e);
+			throw new StorageNotAvailableException(self::UNAVAILABLE . '. Bucket ' . $this->bucket . ' not available. ' . $e->getMessage(), StorageNotAvailableException::STATUS_ERROR, $e);
 		}
 
 		$this->connection = $connection;
@@ -682,27 +850,67 @@ class AmazonS3 extends StorageAdapter {
 	}
 
 	/**
+	 * Überträgt eine geschriebene Datei beim Schließen zu S3. Ein Fehler muss hier hinaus: Verschluckt, meldete
+	 * ownCloud die Datei als gespeichert und löschte beim Verschieben in den S3-Speicher das Original.
+	 *
 	 * @throws \Exception
 	 */
 	public function writeBack($tmpFile) {
 		if (!isset(self::$tmpFiles[$tmpFile])) {
-			return false;
+			return;
 		}
+		$path = self::$tmpFiles[$tmpFile];
+		unset(self::$tmpFiles[$tmpFile]);
 
 		try {
-			$this->getConnection()->putObject([
-				'Bucket' => $this->bucket,
-				'Key' => $this->cleanKey(self::$tmpFiles[$tmpFile]),
-				'SourceFile' => $tmpFile,
-				'ContentType' => \OC::$server->getMimeTypeDetector()->detect($tmpFile),
-				'ContentLength' => \filesize($tmpFile)
-			]);
-
+			$this->upload($tmpFile, $path);
+		} catch (S3Exception | MultipartUploadException $e) {
+			if (!$this->coreKeepsFileAfterFailedWrite()) {
+				$this->failedWrites[$path] = true;
+			}
+			$this->failed($e);
+			$code = $e instanceof AwsException ? $e->getAwsErrorCode() : null;
+			if ($code === 'EntityTooLarge') {
+				throw new EntityTooLargeException('The file is too large for the S3 storage', 0, $e);
+			}
+			if ($e instanceof AwsException && $e->getStatusCode() === 403 && $code !== 'QuotaExceeded') {
+				throw new ForbiddenException('The S3 storage does not allow to write this file', false, $e);
+			}
+			throw new \RuntimeException('The S3 storage did not store the file', 0, $e);
+		} finally {
 			\unlink($tmpFile);
-		} catch (S3Exception $e) {
-			$this->logger->logException($e, ['app'=>'files_external']);
-			return false;
 		}
+	}
+
+	/** Ab 11.1.5 löscht der Kern nach einem Schreibfehler nur noch seine eigenen Zwischendateien */
+	protected function coreKeepsFileAfterFailedWrite(): bool {
+		return \method_exists(Close::class, 'discard');
+	}
+
+	/**
+	 * @throws S3Exception
+	 * @throws MultipartUploadException
+	 */
+	private function upload(string $file, string $key): void {
+		$contentType = \OC::$server->getMimeTypeDetector()->detect($file);
+		\clearstatcache(true, $file);
+		$size = \filesize($file);
+		if ($size > static::MAX_REQUEST_SIZE) {
+			$this->transferInParts(new MultipartUploader($this->getConnection(), $file, [
+				'bucket' => $this->bucket,
+				'key' => $key,
+				'part_size' => static::PART_SIZE,
+				'params' => ['ContentType' => $contentType],
+			]));
+			return;
+		}
+		$this->getConnection()->putObject([
+			'Bucket' => $this->bucket,
+			'Key' => $key,
+			'SourceFile' => $file,
+			'ContentType' => $contentType,
+			'ContentLength' => $size
+		]);
 	}
 
 	/**

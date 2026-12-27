@@ -27,7 +27,7 @@ configured **per mount through the UI or `occ`** — no `config.php` change need
 
 ## Requirements
 
-- owncloud.online / owncloud.online **11.x**
+- owncloud.online **11.1** or newer
 - **PHP 8.4**
 - The core **`files_external`** app enabled (`occ app:enable files_external`)
 - Network access from the server to the S3 endpoint
@@ -99,12 +99,27 @@ up-/download, share and sync it. Directories are emulated with zero-byte
 `…/` marker objects (standard S3 practice); deleting a folder removes all objects
 under its prefix.
 
+Good to know:
+
+- **Rights of the access key:** `s3:ListBucket` on the bucket and `s3:GetObject`,
+  `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on its objects.
+  `s3:CreateBucket` is only needed if the app should create the bucket.
+- **Outages:** if the endpoint does not answer, owncloud.online pauses the storage
+  for up to ten minutes. Files, shares and links stay as they are, sync clients
+  skip the folder and continue with the rest. `occ files_external:verify <mount_id>`
+  ends the pause at once.
+- **Refused uploads:** if S3 does not accept a file (rights, quota, full storage),
+  the upload fails with an error and the existing file stays unchanged.
+- **Large files:** files over 5 GB are transferred in parts, S3 does not accept more
+  in one request.
+
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
 | Mount shows a red ✗ in Storage settings | Wrong key/secret/bucket or endpoint unreachable — run `occ files_external:verify <id>`; check server → endpoint connectivity. |
-| `Creation of bucket failed` | The access key lacks `CreateBucket`/`HeadBucket` rights, or the bucket exists in another account — pre-create the bucket and grant object rights only. |
+| `Bucket … not available` | The access key lacks `CreateBucket`/`HeadBucket` rights, or the bucket exists in another account — pre-create the bucket and grant the rights listed under *Good to know*. |
+| `Storage is temporarily not available` | The endpoint did not answer and the storage is paused for up to ten minutes — fix the cause, then run `occ files_external:verify <id>`. |
 | Files/folders not listed | For MinIO/Ceph set **Enable Path Style** = true; verify **Hostname**/**Port** match the endpoint. |
 | TLS errors | Endpoint uses http → turn **Enable SSL** off (and set the correct port), or fix the endpoint certificate. |
 | Backend missing in Storage settings | `files_external` core app not enabled, or app not enabled: `occ app:enable files_external files_external_s3`. |
